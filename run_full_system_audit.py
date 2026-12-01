@@ -63,8 +63,31 @@ for path, name, exp_status in cloud_endpoints:
             if path == "/api/health":
                 rf_ok = data.get("rf_correction_active") is True
                 rf_count = len(data.get("rf_models", []))
-                passed = passed and rf_ok
-                detail += f" | RF Active: {rf_ok}, Models: {rf_count}"
+                is_stale = bool(data.get("stale", False))
+                status_ok = data.get("status") == "healthy"
+                passed = passed and rf_ok and status_ok and (not is_stale)
+                detail += f" | Status: {data.get('status')}, RF Active: {rf_ok}, Models: {rf_count}, Stale: {is_stale}"
+            elif path == "/api/metadata":
+                from datetime import datetime, timezone
+                lu = data.get("last_updated")
+                fresh_meta = False
+                if lu:
+                    try:
+                        lu_dt = datetime.fromisoformat(lu)
+                        now_cmp = datetime.now(lu_dt.tzinfo or timezone.utc)
+                        age_h = (now_cmp - lu_dt).total_seconds() / 3600.0
+                        fresh_meta = 0 <= age_h <= 12.0
+                        detail += f" | Updated: {lu} ({age_h:.1f}h ago)"
+                    except Exception:
+                        detail += f" | Updated: {lu} (unparseable)"
+                else:
+                    detail += " | Missing last_updated"
+                passed = passed and fresh_meta
+            elif path.startswith("/api/forecast") or path.startswith("/api/model_forecasts"):
+                stale_hdr = r.headers.get("X-Forecast-Stale", "").lower() == "true"
+                row_cnt = len(data) if isinstance(data, list) else 0
+                passed = passed and (row_cnt > 0) and (not stale_hdr)
+                detail += f" | Rows: {row_cnt}, Stale: {stale_hdr}"
             elif path == "/api/cities":
                 c_count = len(data) if isinstance(data, list) else len(data.get("cities", []))
                 passed = passed and (c_count == 45)

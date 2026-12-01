@@ -11,7 +11,7 @@ Rules:
 - Metadata is stored in outputs/metadata.json.
 """
 
-import os
+import os, gc
 import time
 import json
 import threading
@@ -66,8 +66,8 @@ _refresh_lock = threading.Lock()
 
 
 def get_today_date_str():
-    """Returns today's date string in YYYY-MM-DD format."""
-    return date.today().strftime("%Y-%m-%d")
+    """Returns today's date string in YYYY-MM-DD format (IST)."""
+    return get_now_ist().strftime("%Y-%m-%d")
 
 
 def load_metadata():
@@ -119,9 +119,9 @@ def is_cache_fresh():
         print(f"[CacheManager] Error parsing metadata last_updated: {e}")
         return False
 
-    # Secondary safeguard: Check that blended_forecast.csv's first datetime is today or later
-    if not BLENDED_CSV.exists():
-        print("[CacheManager] blended_forecast.csv does not exist -> stale.")
+    # Secondary safeguard: Check that blended_forecast.csv and hybrid_forecast.csv exist and are non-empty
+    if not BLENDED_CSV.exists() or not HYBRID_CSV.exists() or HYBRID_CSV.stat().st_size == 0:
+        print("[CacheManager] blended_forecast.csv or hybrid_forecast.csv missing/empty -> stale.")
         return False
 
     today_str = get_today_date_str()
@@ -448,66 +448,28 @@ def run_adaptive_weighting():
 def run_downstream_updates():
     """
     Refreshes outputs/extreme_alerts.csv and outputs/confidence_scores.csv
-    based on the freshly written hybrid forecast.
-    Captures and prints return code and stderr of ai/alerts.py and ai/confidence_engine.py.
+    in-process based on the freshly written hybrid forecast (avoids spawning
+    memory-heavy child Python processes on constrained containers).
     """
     if not HYBRID_CSV.exists() or HYBRID_CSV.stat().st_size == 0:
         print(f"[CacheManager] Cannot run downstream updates: {HYBRID_CSV} is missing or empty.")
         return
 
     import sys
-    import subprocess
+    if str(BASE_DIR) not in sys.path:
+        sys.path.insert(0, str(BASE_DIR))
 
-    venv_py = BASE_DIR / "venv" / "bin" / "python"
-    venv_py_win = BASE_DIR / "venv" / "Scripts" / "python.exe"
-    if venv_py.exists():
-        py_exec = str(venv_py)
-    elif venv_py_win.exists():
-        py_exec = str(venv_py_win)
-    else:
-        py_exec = sys.executable
+    # Run alerts in-process
+    from ai.alerts import generate_alerts
+    print("[CacheManager] Running downstream alerts in-process...")
+    generate_alerts(input_path=str(HYBRID_CSV), output_path=str(OUTPUTS_DIR / "extreme_alerts.csv"))
+    gc.collect()
 
-    # Run ai/alerts.py
-    alerts_script = BASE_DIR / "ai" / "alerts.py"
-    if alerts_script.exists():
-        print(f"[CacheManager] Running downstream alerts: {alerts_script}...")
-        res_alerts = subprocess.run(
-            [py_exec, str(alerts_script)],
-            cwd=str(BASE_DIR),
-            capture_output=True,
-            text=True
-        )
-        print(f"[CacheManager] ai/alerts.py return code: {res_alerts.returncode}")
-        if res_alerts.stdout:
-            print(f"[CacheManager] ai/alerts.py stdout:\n{res_alerts.stdout}")
-        if res_alerts.stderr:
-            print(f"[CacheManager] ai/alerts.py stderr:\n{res_alerts.stderr}")
-        if res_alerts.returncode != 0:
-            err_msg = res_alerts.stderr.strip() if res_alerts.stderr else res_alerts.stdout.strip()
-            raise RuntimeError(
-                f"[CacheManager] Downstream alerts failed (exit code {res_alerts.returncode}): {alerts_script}\n{err_msg}"
-            )
-
-    # Run ai/confidence_engine.py
-    conf_script = BASE_DIR / "ai" / "confidence_engine.py"
-    if conf_script.exists():
-        print(f"[CacheManager] Running downstream confidence: {conf_script}...")
-        res_conf = subprocess.run(
-            [py_exec, str(conf_script)],
-            cwd=str(BASE_DIR),
-            capture_output=True,
-            text=True
-        )
-        print(f"[CacheManager] ai/confidence_engine.py return code: {res_conf.returncode}")
-        if res_conf.stdout:
-            print(f"[CacheManager] ai/confidence_engine.py stdout:\n{res_conf.stdout}")
-        if res_conf.stderr:
-            print(f"[CacheManager] ai/confidence_engine.py stderr:\n{res_conf.stderr}")
-        if res_conf.returncode != 0:
-            err_msg = res_conf.stderr.strip() if res_conf.stderr else res_conf.stdout.strip()
-            raise RuntimeError(
-                f"[CacheManager] Downstream confidence engine failed (exit code {res_conf.returncode}): {conf_script}\n{err_msg}"
-            )
+    # Run confidence engine in-process
+    from ai.confidence_engine import generate_confidence_dataset
+    print("[CacheManager] Running downstream confidence engine in-process...")
+    generate_confidence_dataset(output_dir=str(OUTPUTS_DIR), data_dir=str(DATA_DIR))
+    gc.collect()
 
 
 def regenerate_forecast(force=False):

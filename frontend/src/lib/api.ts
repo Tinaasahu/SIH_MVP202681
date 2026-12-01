@@ -412,6 +412,25 @@ export interface MetadataRecord {
   models: number;
   city_count?: number;
   model_count?: number;
+  stale?: boolean;
+  last_refresh_error?: string | null;
+}
+
+export function isTimestampStale(isoString?: string | null, maxHours: number = 12): boolean {
+  if (!isoString) return true;
+  try {
+    let clean = isoString.trim();
+    if (!clean) return true;
+    if (!clean.endsWith('Z') && !clean.includes('+') && !clean.includes('-', 10)) {
+      clean += 'Z';
+    }
+    const d = new Date(clean);
+    if (isNaN(d.getTime())) return true;
+    const ageHours = (Date.now() - d.getTime()) / (1000 * 60 * 60);
+    return ageHours > maxHours || ageHours < -1;
+  } catch {
+    return true;
+  }
 }
 
 export type { ConfidenceRecord, ContingencyMetricRecord };

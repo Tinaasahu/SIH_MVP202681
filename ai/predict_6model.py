@@ -1,3 +1,4 @@
+import gc
 import os
 import joblib
 import numpy as np
@@ -52,6 +53,8 @@ def predict_hybrid(df):
         model = joblib.load(model_path)
 
         resid = model.predict(df[FEATURE_COLS])
+        del model
+        gc.collect()
         hybrid = df[f'blend_{var}'].values + resid
 
         if var in ['rainfall', 'wind_speed']:

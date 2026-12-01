@@ -2,7 +2,7 @@
 
 import { useState, useEffect } from 'react';
 import { Activity, Clock, Database, Layers, MapPin, RefreshCw } from 'lucide-react';
-import { getMetadata, MetadataRecord } from '@/lib/api';
+import { getMetadata, MetadataRecord, isTimestampStale } from '@/lib/api';
 
 function formatStatusStripDate(isoString?: string): string {
   if (!isoString) return '—';
@@ -115,7 +115,8 @@ export function StatusStrip() {
       });
   };
 
-  const formattedDate = metadata?.last_updated ? formatStatusStripDate(metadata.last_updated) : null;
+  const formattedDate = metadata?.last_updated ? formatStatusStripDate(metadata.last_updated) : null;
+  const isStale = Boolean(metadata?.stale) || (metadata?.last_updated ? isTimestampStale(metadata.last_updated, 12) : false);
   const cityCount = metadata ? (metadata.cities || metadata.city_count || 45) : null;
   const modelCount = metadata ? (metadata.models || metadata.model_count || 6) : null;
 
@@ -150,6 +151,15 @@ export function StatusStrip() {
                 Standby
               </span>
             </div>
+          ) : isStale ? (
+            <div className="flex items-center gap-2 px-3 py-1 rounded-xl bg-amber-500/15 border border-amber-400/30 shadow-sm">
+              <span className="relative flex h-2 w-2">
+                <span className="inline-flex rounded-full h-2 w-2 bg-amber-400" />
+              </span>
+              <span className="text-[11px] font-bold text-amber-300 tracking-wide uppercase">
+                Stale Cache
+              </span>
+            </div>
           ) : (
             <div className="flex items-center gap-2 px-3 py-1 rounded-xl bg-emerald-500/12 border border-emerald-400/25 shadow-[0_0_12px_rgba(16,185,129,0.12)]">
               <span className="relative flex h-2 w-2">
@@ -162,11 +172,13 @@ export function StatusStrip() {
             </div>
           )}
 
-          <span className={`text-xs font-bold ${isWakingUp ? 'text-amber-300' : isError ? 'text-rose-300' : 'text-[#F3F5FA] hidden sm:inline'}`}>
+          <span className={`text-xs font-bold ${isWakingUp || isStale ? 'text-amber-300' : isError ? 'text-rose-300' : 'text-[#F3F5FA] hidden sm:inline'}`}>
             {isWakingUp
               ? 'Starting AI weather engine… This may take up to 90 seconds.'
               : isError
               ? (statusMessage || 'Server is waking up. Please try again.')
+              : isStale
+              ? 'Cached forecast expired — Refreshing…'
               : 'Active · Auto-Updating'}
           </span>
         </div>

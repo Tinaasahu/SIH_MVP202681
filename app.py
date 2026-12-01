@@ -97,25 +97,50 @@ import time
 import threading
 
 _last_freshness_check = 0
+_last_refresh_attempt = None
+_last_refresh_error = None
+_refresh_in_progress = False
+_refresh_state_lock = threading.Lock()
 
-def check_forecast_freshness_async():
+from api.cache_manager import ensure_fresh_forecast, load_metadata, get_now_ist, is_cache_fresh
+
+
+def check_forecast_freshness_async(force=False):
     """Runs forecast freshness check asynchronously in the background so HTTP requests never block."""
-    global _last_freshness_check
+    global _last_freshness_check, _last_refresh_attempt, _last_refresh_error, _refresh_in_progress
     now = time.time()
-    if now - _last_freshness_check < 3600:  # Check at most once per hour
-        return
-    _last_freshness_check = now
+
+    with _refresh_state_lock:
+        if _refresh_in_progress:
+            return
+        if not force:
+            cooldown = 120 if _last_refresh_error is not None else 3600
+            if now - _last_freshness_check < cooldown:
+                return
+            try:
+                if is_cache_fresh():
+                    _last_freshness_check = now
+                    _last_refresh_error = None
+                    return
+            except Exception:
+                pass
+        _refresh_in_progress = True
+        _last_freshness_check = now
+        _last_refresh_attempt = get_now_ist().strftime("%Y-%m-%dT%H:%M:%S+05:30")
 
     def _worker():
+        global _last_refresh_error, _refresh_in_progress
         try:
-            ensure_fresh_forecast()
+            ensure_fresh_forecast(force=force)
+            _last_refresh_error = None
         except Exception as _e:
-            print(f"[CacheManager] Background refresh notice: {_e}")
+            _last_refresh_error = str(_e)
+            print(f"[CacheManager] Background refresh error: {_e}")
+        finally:
+            with _refresh_state_lock:
+                _refresh_in_progress = False
 
     threading.Thread(target=_worker, daemon=True).start()
-
-
-from api.cache_manager import ensure_fresh_forecast, load_metadata, get_now_ist
 
 # Trigger non-blocking freshness check in background
 try:
@@ -226,18 +251,60 @@ def health_check():
             read_error = str(e)
             print(f"[HealthCheck Error] {e}")
 
+    from datetime import datetime, timezone, timedelta
+    kolkata_tz = timezone(timedelta(hours=5, minutes=30))
+    current_hour_str = datetime.now(kolkata_tz).replace(minute=0, second=0, microsecond=0).strftime("%Y-%m-%d %H:00:00")
+    future_rows = 0
+    if os.path.exists(hybrid_path):
+        try:
+            h_recs = load_csv_records(hybrid_path) or []
+            for hr in h_recs:
+                dt_v = str(hr.get('datetime', '')).replace('T', ' ')
+                if len(dt_v) == 16:
+                    dt_v += ":00"
+                if dt_v >= current_hour_str:
+                    future_rows += 1
+        except Exception:
+            pass
+
+    cache_ok = False
+    try:
+        cache_ok = is_cache_fresh()
+    except Exception:
+        cache_ok = False
+
+    is_stale = (future_rows == 0) or (not cache_ok)
+    if is_stale:
+        try:
+            check_forecast_freshness_async()
+        except Exception:
+            pass
+
     meta = load_metadata() or {}
     models_dir = os.path.join(OUTPUTS_DIR, "models")
     rf_models = [f for f in os.listdir(models_dir) if f.endswith('.joblib')] if os.path.exists(models_dir) else []
 
+    if not rf_active:
+        overall_status = "degraded"
+    elif future_rows == 0:
+        overall_status = "stale"
+    else:
+        overall_status = "healthy"
+
     payload = {
-        "status": "healthy" if rf_active else "degraded",
+        "status": overall_status,
         "rf_correction_active": rf_active,
+        "cache_fresh": cache_ok,
+        "stale": future_rows == 0,
+        "future_rows": future_rows,
         "mean_absolute_difference": mae_diffs,
         "sample_rows_verified": min(500, total_rows),
         "total_hybrid_rows": total_rows,
         "rf_models": sorted(rf_models),
         "last_updated": meta.get("last_updated"),
+        "last_refresh_attempt": _last_refresh_attempt,
+        "last_refresh_error": _last_refresh_error,
+        "refresh_in_progress": _refresh_in_progress,
         "service": "Hybrid Weather AI System",
         "version": "1.0.0"
     }
@@ -261,11 +328,19 @@ def get_metadata():
     now_ist = datetime.now(kolkata_tz)
     now_ist_str = now_ist.strftime("%Y-%m-%dT%H:%M:%S+05:30")
 
-    if not meta:
+    cache_ok = False
+    try:
+        cache_ok = is_cache_fresh()
+    except Exception:
+        cache_ok = False
+
+    if not meta or not cache_ok:
         try:
             check_forecast_freshness_async()
         except Exception:
             pass
+
+    if not meta:
         meta = {
             "last_updated": None,
             "cities": 45,
@@ -274,6 +349,11 @@ def get_metadata():
             "model_count": 6,
             "model_names": ["ECMWF", "GFS", "ICON", "GEM", "UKMO", "JMA"]
         }
+
+    meta = dict(meta)
+    meta["stale"] = not cache_ok
+    if _last_refresh_error:
+        meta["last_refresh_error"] = _last_refresh_error
 
     return jsonify(sanitize_nan(meta))
 
