@@ -86,11 +86,13 @@ def load_metadata():
 
 def save_metadata(metadata_dict):
     """
-    Saves metadata dict to outputs/metadata.json.
+    Saves metadata dict atomically to outputs/metadata.json.
     """
     OUTPUTS_DIR.mkdir(parents=True, exist_ok=True)
-    with open(METADATA_JSON, "w", encoding="utf-8") as f:
+    tmp_path = METADATA_JSON.with_suffix(".json.tmp")
+    with open(tmp_path, "w", encoding="utf-8") as f:
         json.dump(metadata_dict, f, indent=2)
+    os.replace(tmp_path, METADATA_JSON)
     print(f"[CacheManager] Saved metadata to {METADATA_JSON}")
 
 

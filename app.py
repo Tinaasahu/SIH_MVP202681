@@ -100,19 +100,33 @@ _last_freshness_check = 0
 _last_refresh_attempt = None
 _last_refresh_error = None
 _refresh_in_progress = False
+_refresh_started_at = 0.0
+_refresh_thread = None
 _refresh_state_lock = threading.Lock()
+_REFRESH_STALE_TIMEOUT_SECONDS = 600
 
 from api.cache_manager import ensure_fresh_forecast, load_metadata, get_now_ist, is_cache_fresh
 
 
 def check_forecast_freshness_async(force=False):
     """Runs forecast freshness check asynchronously in the background so HTTP requests never block."""
-    global _last_freshness_check, _last_refresh_attempt, _last_refresh_error, _refresh_in_progress
+    global _last_freshness_check, _last_refresh_attempt, _last_refresh_error
+    global _refresh_in_progress, _refresh_started_at, _refresh_thread
     now = time.time()
 
     with _refresh_state_lock:
         if _refresh_in_progress:
-            return
+            thread_alive = _refresh_thread is not None and _refresh_thread.is_alive()
+            elapsed = now - _refresh_started_at
+            if thread_alive and elapsed < _REFRESH_STALE_TIMEOUT_SECONDS:
+                return
+            print(
+                f"[CacheManager] Clearing stale refresh state "
+                f"(thread_alive={thread_alive}, elapsed={elapsed:.1f}s)."
+            )
+            _refresh_in_progress = False
+            _refresh_thread = None
+
         if not force:
             cooldown = 120 if _last_refresh_error is not None else 3600
             if now - _last_freshness_check < cooldown:
@@ -124,29 +138,29 @@ def check_forecast_freshness_async(force=False):
                     return
             except Exception:
                 pass
+
         _refresh_in_progress = True
+        _refresh_started_at = now
         _last_freshness_check = now
         _last_refresh_attempt = get_now_ist().strftime("%Y-%m-%dT%H:%M:%S+05:30")
 
-    def _worker():
-        global _last_refresh_error, _refresh_in_progress
-        try:
-            ensure_fresh_forecast(force=force)
-            _last_refresh_error = None
-        except Exception as _e:
-            _last_refresh_error = str(_e)
-            print(f"[CacheManager] Background refresh error: {_e}")
-        finally:
-            with _refresh_state_lock:
-                _refresh_in_progress = False
+        def _worker():
+            global _last_refresh_error, _refresh_in_progress, _refresh_thread
+            current = threading.current_thread()
+            try:
+                ensure_fresh_forecast(force=force)
+                _last_refresh_error = None
+            except Exception as _e:
+                _last_refresh_error = str(_e)
+                print(f"[CacheManager] Background refresh error: {_e}")
+            finally:
+                with _refresh_state_lock:
+                    if _refresh_thread is current:
+                        _refresh_in_progress = False
+                        _refresh_thread = None
 
-    threading.Thread(target=_worker, daemon=True).start()
-
-# Trigger non-blocking freshness check in background
-try:
-    check_forecast_freshness_async()
-except Exception as _e:
-    print(f"[Warning] Background startup notice: {_e}")
+        _refresh_thread = threading.Thread(target=_worker, daemon=True)
+        _refresh_thread.start()
 
 
 @app.before_request
@@ -159,6 +173,10 @@ def handle_options_preflight():
         res.headers['Access-Control-Allow-Headers'] = 'Content-Type, Authorization, Cache-Control, Pragma, Accept, X-Requested-With, Origin'
         res.headers['Access-Control-Max-Age'] = '86400'
         return res
+    try:
+        check_forecast_freshness_async()
+    except Exception as _e:
+        print(f"[Warning] Background freshness check notice: {_e}")
 
 
 @app.after_request
